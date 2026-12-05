@@ -1,0 +1,49 @@
+name: Paperclip local PostgreSQL fallback
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/paperclip-postgres.yml'
+permissions: {}
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: lab
+          POSTGRES_PASSWORD: synthetic-local-only
+          POSTGRES_DB: paperclip
+        ports:
+          - 5432/tcp
+        options: --health-cmd "pg_isready -U lab -d paperclip" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - name: Start Paperclip with disposable database
+        env:
+          LAB_DB_PORT: ${{ job.services.postgres.ports[5432] }}
+        run: |
+          set -eu
+          lab="$(mktemp -d)"
+          pid=""
+          trap 'if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi; rm -rf "$lab"' EXIT
+          mkdir -p "$lab/home" "$lab/app"
+          cd "$lab/app"
+          export HOME="$lab/home" npm_config_cache="$lab/cache"
+          npm init -y >/dev/null
+          npm install --ignore-scripts --no-audit --no-fund --save-exact paperclipai@2026.1202.0
+          cli="$PWD/node_modules/.bin/paperclipai"
+          env -i HOME="$HOME" PATH="$PATH" CI=true DATABASE_URL="postgresql://lab:synthetic-local-only@127.0.0.1:$LAB_DB_PORT/paperclip" timeout 240 "$cli" onboard --yes --bind loopback --no-install-service --data-dir "$lab/data" > "$lab/server.log" 2>&1 &
+          pid=$!
+          ok=0
+          for i in $(seq 1 90); do
+            if curl -fsS --max-time 2 http://127.0.0.1:3100/api/health > "$lab/health.json" 2>/dev/null; then ok=1; break; fi
+            if ! kill -0 "$pid" 2>/dev/null; then break; fi
+            sleep 2
+          done
+          if [ "$ok" != 1 ]; then
+            grep -Ei 'error|failed|missing|listen|port|postgres' "$lab/server.log" | tail -30 | sed -E 's#(postgres(ql)?://)[^ ]+#\1[redacted]#g' || true
+            exit 1
+          fi
+          env -i HOME="$HOME" PATH="$PATH" CI=true timeout 30 "$cli" health --api-base http://127.0.0.1:3100 --json
