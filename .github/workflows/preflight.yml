@@ -1,0 +1,24 @@
+name: Isolated environment preflight
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/preflight.yml'
+permissions: {}
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Runtime and registry
+        run: |
+          node --version
+          npm --version
+          df -h .
+          npm view paperclipai@2026.1202.0 version --fetch-retries=0 --fetch-timeout=20000
+      - name: Loopback connectivity
+        run: |
+          python3 -m http.server 18765 --bind 127.0.0.1 >/tmp/lab-http.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          curl --fail --retry 5 --retry-connrefused --retry-delay 1 --max-time 10 http://127.0.0.1:18765/ >/dev/null
