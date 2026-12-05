@@ -1,0 +1,27 @@
+name: Paperclip package inspection
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/package-inspection.yml'
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Inspect pinned package without executing lifecycle scripts
+        run: |
+          set -eu
+          cd "$(mktemp -d)"
+          npm view paperclipai@2026.1202.0 version license engines dist.integrity dist.tarball repository scripts --json
+          npm pack paperclipai@2026.1202.0 --ignore-scripts --fetch-retries=1 --fetch-timeout=30000 --json > pack.json
+          python3 - <<'PY'
+          import json, tarfile
+          p=json.load(open('pack.json'))[0]
+          print('Package:',p['name'],p['version'],'Integrity:',p['integrity'])
+          with tarfile.open(p['filename']) as t:
+              m=json.load(t.extractfile('package/package.json'))
+              for k in ('name','version','license','engines','bin','scripts','dependencies','optionalDependencies'):
+                  print(k,json.dumps(m.get(k),sort_keys=True))
+          PY
