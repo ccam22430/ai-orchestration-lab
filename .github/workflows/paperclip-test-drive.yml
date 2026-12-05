@@ -1,0 +1,25 @@
+name: Paperclip test drive discovery
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/paperclip-test-drive.yml'
+permissions: {}
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Discover isolated startup options
+        run: |
+          set -eu
+          lab="$(mktemp -d)"
+          trap 'rm -rf "$lab"' EXIT
+          mkdir -p "$lab/home" "$lab/app"
+          cd "$lab/app"
+          export HOME="$lab/home" npm_config_cache="$lab/cache"
+          npm init -y >/dev/null
+          npm install --ignore-scripts --no-audit --no-fund --save-exact paperclipai@2026.1202.0
+          for cmd in test-drive run onboard health; do
+            env -i HOME="$HOME" PATH="$PATH" CI=true timeout 30 ./node_modules/.bin/paperclipai "$cmd" --help
+          done
