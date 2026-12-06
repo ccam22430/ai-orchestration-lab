@@ -28,11 +28,18 @@ jobs:
           done
           sudo -u labprobe env -i PATH=/usr/bin:/bin curl -fsS --max-time 3 http://127.0.0.1:18765/ >/dev/null
           echo "loopback=PASS"
-          curl -fsS --max-time 10 https://api.github.com/zen >/dev/null
-          echo "runner_egress=PASS"
-          if sudo -u labprobe env -i PATH=/usr/bin:/bin curl -fsS --max-time 5 https://api.github.com/zen >/dev/null 2>&1; then
-            echo "isolated_egress=FAIL"
+          ip="$(getent ahostsv4 api.github.com | awk 'NR==1 {print $1}')"
+          test -n "$ip"
+          curl -4 -fsS --max-time 10 --resolve "api.github.com:443:$ip" https://api.github.com/zen >/dev/null
+          echo "runner_ipv4=PASS"
+          before="$(sudo iptables -L OUTPUT -v -n -x | awk -v u="$uid" '$0 ~ ("owner UID match " u "($| )") {print $1; exit}')"
+          test -n "$before"
+          if sudo -u labprobe env -i PATH=/usr/bin:/bin curl -4 -fsS --max-time 5 --resolve "api.github.com:443:$ip" https://api.github.com/zen >/dev/null 2>&1; then
+            echo "isolated_ipv4=FAIL"
             exit 1
           fi
-          echo "isolated_egress=blocked"
-          echo "Synthetic UID isolation probe completed" >> "$GITHUB_STEP_SUMMARY"
+          after="$(sudo iptables -L OUTPUT -v -n -x | awk -v u="$uid" '$0 ~ ("owner UID match " u "($| )") {print $1; exit}')"
+          test "$after" -gt "$before"
+          echo "isolated_ipv4=PASS"
+          echo "IPv6 rule installed; actual IPv6 connectivity not qualified"
+          echo "Synthetic UID isolation probe completed (IPv4 only)" >> "$GITHUB_STEP_SUMMARY"
