@@ -70,7 +70,7 @@ jobs:
           python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["assigneeAgentId"]==sys.argv[2] and d["status"]=="in_progress"; assert sys.argv[3] in (d.get("checkoutRunId"),d.get("executionRunId"))' "$tmp" "$PAPERCLIP_AGENT_ID" "$PAPERCLIP_RUN_ID"
           printf '%s\n' "$PAPERCLIP_RUN_ID" >> "$root/$role.runs"
           if [ "$role" = A ]; then
-            code="$(api -o "$tmp" -w '%{http_code}' -X PATCH -H 'Content-Type: application/json' -d '{"status":"blocked","comment":"Synthetic handoff: original worker cannot proceed"}' "$base/api/issues/$iid")"
+            code="$(api -o "$tmp" -w '%{http_code}' -X PATCH -H 'Content-Type: application/json' -d "$(python3 -c 'import json,sys; print(json.dumps({"status":"blocked","comment":"Synthetic handoff: original worker cannot proceed","unblockDescriptor":{"owner":{"agentId":sys.argv[1]},"action":"Request controlled reassignment to a capable replacement worker"}}))' "$PAPERCLIP_AGENT_ID")" "$base/api/issues/$iid")"
           else
             code="$(api -o "$tmp" -w '%{http_code}' -X PATCH -H 'Content-Type: application/json' -d '{"status":"done","comment":"Synthetic replacement worker completed task"}' "$base/api/issues/$iid")"
           fi
@@ -97,7 +97,7 @@ jobs:
           sleep 10
           pc issue get "$iid" > "$lab/before.json"
           python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["status"]=="blocked" and d["assigneeAgentId"]==sys.argv[2] and not d.get("checkoutRunId") and not d.get("executionRunId"); print("HANDOFF_SOURCE_RELEASED")' "$lab/before.json" "$a"
-          payload="$(python3 -c 'import json,sys; print(json.dumps({"status":"todo","assigneeAgentId":sys.argv[1]}))' "$b")"
+          payload="$(python3 -c 'import json,sys; print(json.dumps({"status":"todo","assigneeAgentId":sys.argv[1],"unblockDescriptor":None}))' "$b")"
           curl -fsS --max-time 10 -X PATCH -H "Content-Type: application/json" -d "$payload" "http://127.0.0.1:3100/api/issues/$iid" > "$lab/reassigned.json"
           for i in $(seq 1 45); do test ! -s "$lab/B.done" || break; sleep 2; done
           test -s "$lab/B.done"
