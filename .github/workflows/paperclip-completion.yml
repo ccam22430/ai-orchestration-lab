@@ -34,7 +34,12 @@ jobs:
           npm init -y >/dev/null
           npm install --ignore-scripts --no-audit --no-fund --save-exact paperclipai@2026.1202.0
           cli="$PWD/node_modules/.bin/paperclipai"
-          env -i HOME="$HOME" PATH="$PATH" CI=true PAPERCLIP_TELEMETRY_DISABLED=true DO_NOT_TRACK=1 DATABASE_URL="postgresql://lab:synthetic-local-only@127.0.0.1:$LAB_DB_PORT/paperclip" timeout 420 "$cli" onboard --yes --bind loopback --no-install-service --data-dir "$lab/data" > "$lab/server.log" 2>&1 &
+          # Block outbound traffic after dependency installation; local PostgreSQL and HTTP remain available.
+          sudo iptables -I OUTPUT 1 ! -o lo -m owner --uid-owner "$(id -u)" -j REJECT
+          sudo ip6tables -I OUTPUT 1 ! -o lo -m owner --uid-owner "$(id -u)" -j REJECT
+          sudo iptables -C OUTPUT ! -o lo -m owner --uid-owner "$(id -u)" -j REJECT
+          sudo ip6tables -C OUTPUT ! -o lo -m owner --uid-owner "$(id -u)" -j REJECT
+          env -i HOME="$HOME" PATH="$PATH" CI=true PAPERCLIP_TELEMETRY_DISABLED=1 DO_NOT_TRACK=1 DATABASE_URL="postgresql://lab:synthetic-local-only@127.0.0.1:$LAB_DB_PORT/paperclip" timeout 420 "$cli" onboard --yes --bind loopback --no-install-service --data-dir "$lab/data" > "$lab/server.log" 2>&1 &
           pid=$!
           ok=0
           for i in $(seq 1 90); do
@@ -47,7 +52,7 @@ jobs:
             exit 1
           fi
           env -i HOME="$HOME" PATH="$PATH" CI=true timeout 30 "$cli" health --api-base http://127.0.0.1:3100 --json
-          pc() { env -i HOME="$HOME" PATH="$PATH" CI=true PAPERCLIP_TELEMETRY_DISABLED=true timeout 30 "$cli" "$@" --api-base http://127.0.0.1:3100 --json; }
+          pc() { env -i HOME="$HOME" PATH="$PATH" CI=true PAPERCLIP_TELEMETRY_DISABLED=1 timeout 30 "$cli" "$@" --api-base http://127.0.0.1:3100 --json; }
           pc company create --payload-json '{"name":"Synthetic Lab"}' > "$lab/company.json"
           cid="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$lab/company.json")"
           echo "Company created: $cid"
@@ -55,19 +60,57 @@ jobs:
           python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps({k:v for k,v in d.get("components",{}).get("schemas",{}).items() if "CreateAgent" in k},indent=2))' "$lab/openapi.json"
           pc agent create -C "$cid" --payload-json '{"name":"Coordinator","role":"ceo","adapterType":"process","adapterConfig":{"command":"/bin/true","args":[]},"runtimeConfig":{"heartbeat":{"enabled":false}}}' > "$lab/leader.json"
           leader="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$lab/leader.json")"
+          cat > "$lab/worker.py" <<'PYWORKER'
+          """Synthetic test worker; no credentials printed, no external endpoints."""
+          import json
+          import os
+          import pathlib
+          import urllib.request
+          import urllib.error
+          import uuid
+          
+          root = pathlib.Path(__file__).resolve().parent
+          agent = str(uuid.UUID(os.environ["PAPERCLIP_AGENT_ID"]))
+          run = str(uuid.UUID(os.environ["PAPERCLIP_RUN_ID"]))
+          company = str(uuid.UUID(json.loads((root / "company.json").read_text())["id"]))
+          headers = {"Authorization": "Bearer " + os.environ["PAPERCLIP_API_KEY"],
+                     "X-Paperclip-Run-Id": run, "Content-Type": "application/json"}
+          
+          def request(path, method="GET", body=None):
+              req = urllib.request.Request("http://127.0.0.1:3100" + path,
+                                           headers=headers, method=method,
+                                           data=None if body is None else json.dumps(body).encode())
+              with urllib.request.urlopen(req, timeout=10) as response:
+                  return json.load(response)
+          
+          def record(name, value):
+              with (root / name).open("a") as out:
+                  out.write(value + "\n")
+          
+          record("invocations", run)
+          issues = request("/api/companies/" + company + "/issues")
+          assert isinstance(issues, list)
+          owned = [i for i in issues if i.get("assigneeAgentId") == agent
+                   and i.get("status") == "in_progress"
+                   and i.get("checkoutRunId") == run and i.get("executionRunId") == run]
+          if not owned:
+              record("skipped", run)
+              raise SystemExit(0)
+          assert len(owned) == 1, "ambiguous owned task"
+          issue = str(uuid.UUID(owned[0]["id"]))
+          try:
+              result = request("/api/issues/" + issue, "PATCH", {"status": "done"})
+          except urllib.error.HTTPError as error:
+              record("patch_errors", str(error.code))
+              raise SystemExit(1)
+          assert result["id"] == issue and result["status"] == "done"
+          record("witness", issue + " " + run)
+          PYWORKER
           cat > "$lab/worker.sh" <<'WORKER'
           #!/bin/sh
-          set -eu
-          base=http://127.0.0.1:3100
-          : "${PAPERCLIP_AGENT_ID:?missing agent identity}"
-          : "${PAPERCLIP_API_KEY:?missing agent credential}"
-          : "${PAPERCLIP_RUN_ID:?missing run identity}"
-          : "${PAPERCLIP_TASK_ID:?missing task identity}"
-          root="$(dirname "$0")"
-          printf '%s\n' "$PAPERCLIP_RUN_ID" >> "$root/invocations"
-          curl -fsS --max-time 10 -X PATCH "$base/api/issues/$PAPERCLIP_TASK_ID" -H "Authorization: Bearer $PAPERCLIP_API_KEY" -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID" -H 'Content-Type: application/json' -d '{"status":"done"}' > "$root/completion.json"
-          printf '%s\n' "$PAPERCLIP_TASK_ID" >> "$root/witness"
+          exec python3 "$(dirname "$0")/worker.py"
           WORKER
+          python3 -m py_compile "$lab/worker.py"
           chmod 700 "$lab/worker.sh"
           for name in Developer Reviewer Skills; do
             payload="$(python3 -c 'import json,sys; print(json.dumps(dict(name=sys.argv[1],role="engineer",reportsTo=sys.argv[2],adapterType="process",adapterConfig=dict(command=sys.argv[3],args=[]),runtimeConfig=dict(heartbeat=dict(enabled=False,intervalSec=3600)))))' "$name" "$leader" "$lab/worker.sh")"
@@ -87,8 +130,9 @@ jobs:
           sleep 15
           pc issue get "$iid" > "$lab/final.json"
           pc issue runs "$iid" > "$lab/runs.json"
-          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps(d,indent=2)[:12000]); assert d' "$lab/runs.json"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d; print(json.dumps([{k:r.get(k) for k in ("runId","runtimeMode","status","adapterType")} for r in d])); assert all(r.get("runtimeMode")=="legacy" for r in d)' "$lab/runs.json"
           test -s "$lab/witness"
+          test ! -s "$lab/patch_errors"
           python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["status"]=="done"; print("Final status:",d["status"])' "$lab/final.json"
           echo "Invocations: $(wc -l < "$lab/invocations"); completion effects: $(wc -l < "$lab/witness")"
           test "$(wc -l < "$lab/witness")" -eq 1
