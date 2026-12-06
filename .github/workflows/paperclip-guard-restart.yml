@@ -1,0 +1,158 @@
+name: Paperclip guard restart qualification
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/paperclip-guard-restart.yml'
+permissions: {}
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: lab
+          POSTGRES_PASSWORD: synthetic-local-only
+          POSTGRES_DB: paperclip
+        ports:
+          - 5432/tcp
+        options: --health-cmd "pg_isready -U lab -d paperclip" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - name: Start Paperclip with disposable database
+        env:
+          LAB_DB_PORT: ${{ job.services.postgres.ports[5432] }}
+        run: |
+          set -eu
+          lab="$(mktemp -d)"
+          pid=""
+          trap 'if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi; rm -rf "$lab"' EXIT
+          mkdir -p "$lab/home" "$lab/app"
+          cd "$lab/app"
+          export HOME="$lab/home" npm_config_cache="$lab/cache"
+          npm init -y >/dev/null
+          npm install --ignore-scripts --no-audit --no-fund --save-exact paperclipai@2026.1202.0
+          cli="$PWD/node_modules/.bin/paperclipai"
+          env -i HOME="$HOME" PATH="$PATH" CI=true PAPERCLIP_TELEMETRY_DISABLED=true DO_NOT_TRACK=1 DATABASE_URL="postgresql://lab:synthetic-local-only@127.0.0.1:$LAB_DB_PORT/paperclip" timeout 660 "$cli" onboard --yes --bind loopback --no-install-service --data-dir "$lab/data" > "$lab/server.log" 2>&1 &
+          pid=$!
+          ok=0
+          for i in $(seq 1 90); do
+            if curl -fsS --max-time 2 http://127.0.0.1:3100/api/health > "$lab/health.json" 2>/dev/null; then ok=1; break; fi
+            if ! kill -0 "$pid" 2>/dev/null; then break; fi
+            sleep 2
+          done
+          if [ "$ok" != 1 ]; then
+            grep -Ei 'error|failed|missing|listen|port|postgres' "$lab/server.log" | tail -30 | sed -E 's#(postgres(ql)?://)[^ ]+#\1[redacted]#g' || true
+            exit 1
+          fi
+          env -i HOME="$HOME" PATH="$PATH" CI=true timeout 30 "$cli" health --api-base http://127.0.0.1:3100 --json
+          pc() { env -i HOME="$HOME" PATH="$PATH" CI=true PAPERCLIP_TELEMETRY_DISABLED=true timeout 30 "$cli" "$@" --api-base http://127.0.0.1:3100 --json; }
+          pc company create --payload-json '{"name":"Synthetic Lab"}' > "$lab/company.json"
+          cid="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$lab/company.json")"
+          echo "Company created: $cid"
+          pc openapi > "$lab/openapi.json"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps({k:v for k,v in d.get("components",{}).get("schemas",{}).items() if "CreateAgent" in k},indent=2))' "$lab/openapi.json"
+          cat > "$lab/worker.sh" <<'WORKER'
+          #!/bin/sh
+          set -eu
+          root="$(dirname "$0")"
+          base=http://127.0.0.1:3100
+          : "${PAPERCLIP_AGENT_ID:?}" "${PAPERCLIP_RUN_ID:?}" "${PAPERCLIP_API_KEY:?}"
+          api() { curl -sS --max-time 10 -H "Authorization: Bearer $PAPERCLIP_API_KEY" -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID" "$@"; }
+          tmp="$(mktemp "$root/response.XXXXXX")"
+          trap 'rm -f "$tmp"' EXIT
+          for i in $(seq 1 30); do
+            test ! -s "$root/issue.id" || break
+            sleep 1
+          done
+          iid="$(cat "$root/issue.id")"
+          if [ -s "$root/other.id" ]; then
+            other="$(cat "$root/other.id")"
+            if [ ! -f "$root/other.done" ]; then iid="$other"; fi
+          fi
+          code="$(api -o "$tmp" -w '%{http_code}' "$base/api/issues/$iid")"
+          test "$code" = 200
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["status"]=="in_progress" and d["assigneeAgentId"]==sys.argv[2]; assert sys.argv[3] in (d.get("checkoutRunId"),d.get("executionRunId"))' "$tmp" "$PAPERCLIP_AGENT_ID" "$PAPERCLIP_RUN_ID"
+          printf '%s\n' "$PAPERCLIP_RUN_ID" >> "$root/invocations"
+          if [ "$iid" = "$(cat "$root/issue.id")" ] && [ ! -f "$root/repaired" ]; then exit 42; fi
+          code="$(api -o "$tmp" -w '%{http_code}' -X PATCH -H "Content-Type: application/json" -d '{"status":"done","comment":"Synthetic successful completion"}' "$base/api/issues/$iid")"
+          test "$code" = 200
+          if [ "$iid" != "$(cat "$root/issue.id")" ]; then touch "$root/other.done"; fi
+          WORKER
+          chmod 700 "$lab/worker.sh"
+          payload="$(python3 -c 'import json,sys; print(json.dumps(dict(name="FailingWorker",role="engineer",adapterType="process",adapterConfig=dict(command=sys.argv[1],args=[]),runtimeConfig=dict(heartbeat=dict(enabled=False)))))' "$lab/worker.sh")"
+          pc agent create -C "$cid" --payload-json "$payload" > "$lab/agent.json"
+          aid="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$lab/agent.json")"
+          pc issue create -C "$cid" --title "Synthetic permanent failure" --status todo --assignee-agent-id "$aid" > "$lab/issue.json"
+          python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$lab/issue.json" > "$lab/issue.id"
+          iid="$(cat "$lab/issue.id")"
+          # Independent controller: poll failures and create a durable hold once.
+          cat > "$lab/guard.py" <<'GUARD'
+          import json,sys,time,urllib.request
+          iid,root,phase=sys.argv[1:]
+          base="http://127.0.0.1:3100/api/issues/"+iid
+          def request(url, data=None):
+              req=urllib.request.Request(url,data=None if data is None else json.dumps(data).encode(),headers={"Content-Type":"application/json"})
+              with urllib.request.urlopen(req,timeout=10) as r:
+                  return r.status,json.load(r)
+          deadline=time.monotonic()+120
+          while time.monotonic()<deadline:
+              _,runs=request(base+"/runs")
+              failed=sum(r["status"]=="failed" for r in runs)
+              print("GUARD_FAILURE_COUNT",failed,flush=True)
+              if phase=="before" and failed>=1:
+                  print("GUARD_INTERRUPTION",failed,flush=True)
+                  import os,signal
+                  os.kill(os.getpid(),signal.SIGKILL)
+              if failed>=2:
+                  assert phase=="after"
+                  status,hold=request(base+"/tree-holds",{"mode":"pause","reason":"Automatic synthetic failure threshold"})
+                  assert status==201
+                  json.dump(hold,open(root+"/pause.json","w"))
+                  print("AUTO_GUARD_TRIGGERED",failed,flush=True)
+                  assert failed==2
+                  break
+              time.sleep(1)
+          else:
+              raise RuntimeError("guard deadline exceeded")
+          GUARD
+          set +e
+          python3 "$lab/guard.py" "$iid" "$lab" before
+          rc=$?
+          set -e
+          test "$rc" = 137
+          test ! -f "$lab/pause.json"
+          echo GUARD_RESTART_FRESH_PROCESS
+          python3 "$lab/guard.py" "$iid" "$lab" after
+          hid="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["hold"]["id"])' "$lab/pause.json")"
+          sleep 5
+          test "$(wc -l < "$lab/invocations")" = 2
+          pc issue create -C "$cid" --title "Independent healthy task" --status backlog > "$lab/other.json"
+          python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$lab/other.json" > "$lab/other.id"
+          oid="$(cat "$lab/other.id")"
+          curl -fsS -X PATCH -H 'Content-Type: application/json' -d "{\"status\":\"todo\",\"assigneeAgentId\":\"$aid\"}" http://127.0.0.1:3100/api/issues/$oid > /dev/null
+          for i in $(seq 1 30); do
+            sleep 2
+            test ! -f "$lab/other.done" || break
+          done
+          test -f "$lab/other.done"
+          pc issue get "$oid" > "$lab/other-final.json"
+          python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["status"]=="done"' "$lab/other-final.json"
+          pc issue runs "$iid" > "$lab/paused-runs.json"
+          for i in $(seq 1 8); do
+            sleep 15
+            pc issue runs "$iid" > "$lab/current-runs.json"
+            python3 -c 'import json,sys; a,b=[json.load(open(p)) for p in sys.argv[1:]]; assert len(a)==len(b); assert all(x["status"] not in ("running","queued","scheduled_retry") for x in b)' "$lab/paused-runs.json" "$lab/current-runs.json"
+          done
+          echo TASK_ISOLATION_PASS
+          touch "$lab/repaired"
+          code="$(curl -sS --max-time 10 -o "$lab/release.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"reason":"Synthetic repair verified"}' http://127.0.0.1:3100/api/issues/$iid/tree-holds/$hid/release)"
+          echo "TASK_RELEASE_HTTP=$code"
+          test "$code" = 200 || { cat "$lab/release.json"; exit 1; }
+          for i in $(seq 1 45); do
+            sleep 2
+            pc issue get "$iid" > "$lab/final.json"
+            if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["status"]=="done" and not d.get("checkoutRunId") and not d.get("executionRunId")' "$lab/final.json" 2>/dev/null; then echo TASK_RESUME_PASS; echo GUARD_RESTART_PASS; exit 0; fi
+          done
+          exit 1
