@@ -1,0 +1,110 @@
+name: Paperclip concurrent workload qualification
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/paperclip-concurrent-workload.yml'
+permissions: {}
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: lab
+          POSTGRES_PASSWORD: synthetic-local-only
+          POSTGRES_DB: paperclip
+        ports:
+          - 5432/tcp
+        options: --health-cmd "pg_isready -U lab -d paperclip" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - name: Start Paperclip with disposable database
+        env:
+          LAB_DB_PORT: ${{ job.services.postgres.ports[5432] }}
+        run: |
+          set -eu
+          lab="$(mktemp -d)"
+          pid=""
+          trap 'if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi; rm -rf "$lab"' EXIT
+          mkdir -p "$lab/home" "$lab/app"
+          cd "$lab/app"
+          export HOME="$lab/home" npm_config_cache="$lab/cache"
+          npm init -y >/dev/null
+          npm install --ignore-scripts --no-audit --no-fund --save-exact paperclipai@2026.1202.0
+          cli="$PWD/node_modules/.bin/paperclipai"
+          env -i HOME="$HOME" PATH="$PATH" CI=true PAPERCLIP_TELEMETRY_DISABLED=true DO_NOT_TRACK=1 DATABASE_URL="postgresql://lab:synthetic-local-only@127.0.0.1:$LAB_DB_PORT/paperclip" timeout 420 "$cli" onboard --yes --bind loopback --no-install-service --data-dir "$lab/data" > "$lab/server.log" 2>&1 &
+          pid=$!
+          ok=0
+          for i in $(seq 1 90); do
+            if curl -fsS --max-time 2 http://127.0.0.1:3100/api/health > "$lab/health.json" 2>/dev/null; then ok=1; break; fi
+            if ! kill -0 "$pid" 2>/dev/null; then break; fi
+            sleep 2
+          done
+          if [ "$ok" != 1 ]; then
+            grep -Ei 'error|failed|missing|listen|port|postgres' "$lab/server.log" | tail -30 | sed -E 's#(postgres(ql)?://)[^ ]+#\1[redacted]#g' || true
+            exit 1
+          fi
+          env -i HOME="$HOME" PATH="$PATH" CI=true timeout 30 "$cli" health --api-base http://127.0.0.1:3100 --json
+          pc() { env -i HOME="$HOME" PATH="$PATH" CI=true PAPERCLIP_TELEMETRY_DISABLED=true timeout 30 "$cli" "$@" --api-base http://127.0.0.1:3100 --json; }
+          pc company create --payload-json '{"name":"Synthetic Lab"}' > "$lab/company.json"
+          cid="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$lab/company.json")"
+          echo "Company created: $cid"
+          pc openapi > "$lab/openapi.json"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps({k:v for k,v in d.get("components",{}).get("schemas",{}).items() if "CreateAgent" in k},indent=2))' "$lab/openapi.json"
+          cat > "$lab/worker.sh" <<'WORKER'
+          #!/bin/sh
+          set -eu
+          root="$(dirname "$0")"
+          base=http://127.0.0.1:3100
+          : "${PAPERCLIP_AGENT_ID:?}" "${PAPERCLIP_RUN_ID:?}" "${PAPERCLIP_API_KEY:?}"
+          api() { curl -sS --max-time 15 -H "Authorization: Bearer $PAPERCLIP_API_KEY" -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID" "$@"; }
+          tmp="$(mktemp "$root/response.XXXXXX")"
+          trap 'rm -f "$tmp"' EXIT
+          role="$1"
+          for i in $(seq 1 60); do test ! -s "$root/$role.issue" || break; sleep 1; done
+          iid="$(cat "$root/$role.issue")"
+          printf '%s\n' "$PAPERCLIP_RUN_ID" >> "$root/$role.invocations"
+          code="$(api -o "$tmp" -w '%{http_code}' "$base/api/issues/$iid")"
+          test "$code" = 200
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["assigneeAgentId"]==sys.argv[2] and d["status"]=="in_progress"; assert sys.argv[3] in (d.get("checkoutRunId"),d.get("executionRunId"))' "$tmp" "$PAPERCLIP_AGENT_ID" "$PAPERCLIP_RUN_ID"
+          touch "$root/$role.ready"
+          for i in $(seq 1 60); do test ! -e "$root/release" || break; sleep 1; done
+          test -e "$root/release"
+          code="$(api -o "$tmp" -w '%{http_code}' -X PATCH -H 'Content-Type: application/json' -d '{"status":"done","comment":"Synthetic concurrent completion witness"}' "$base/api/issues/$iid")"
+          echo "$role completion_http=$code" >> "$root/diagnostic"
+          test "$code" = 200
+          printf '%s\n' "$PAPERCLIP_RUN_ID" > "$root/$role.done"
+          WORKER
+          chmod 700 "$lab/worker.sh"
+          for role in A B C D; do
+            payload="$(python3 -c 'import json,sys; print(json.dumps(dict(name="Worker"+sys.argv[1],role="engineer",adapterType="process",adapterConfig=dict(command=sys.argv[2],args=[sys.argv[1]]),runtimeConfig=dict(heartbeat=dict(enabled=False)))))' "$role" "$lab/worker.sh")"
+            pc agent create -C "$cid" --payload-json "$payload" > "$lab/$role.json"
+          done
+          for role in A B C D; do
+            aid="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$lab/$role.json")"
+            pc issue create -C "$cid" --title "Synthetic concurrent task $role" --status todo --assignee-agent-id "$aid" > "$lab/$role.task"
+            python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$lab/$role.task" > "$lab/$role.issue"
+          done
+          for i in $(seq 1 25); do
+            if test -e "$lab/A.ready" && test -e "$lab/B.ready" && test -e "$lab/C.ready" && test -e "$lab/D.ready"; then break; fi
+            sleep 2
+          done
+          for role in A B C D; do test -e "$lab/$role.ready"; done
+          touch "$lab/release"
+          for i in $(seq 1 45); do
+            if test -s "$lab/A.done" && test -s "$lab/B.done" && test -s "$lab/C.done" && test -s "$lab/D.done"; then break; fi
+            sleep 2
+          done
+          sleep 10
+          cat "$lab/diagnostic" || true
+          for role in A B C D; do
+            iid="$(cat "$lab/$role.issue")"
+            pc issue get "$iid" > "$lab/$role.final"
+            pc issue runs "$iid" > "$lab/$role.runs"
+            python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=json.load(open(sys.argv[2])); print("CONCURRENT_RESULT",sys.argv[3],d["status"],d.get("checkoutRunId"),d.get("executionRunId"),[(x.get("runId"),x.get("status")) for x in r]); assert d["status"]=="done" and not d.get("checkoutRunId") and not d.get("executionRunId"); assert len(r)==1 and r[0]["status"]=="succeeded"' "$lab/$role.final" "$lab/$role.runs" "$role"
+            test -s "$lab/$role.done"
+            test "$(wc -l < "$lab/$role.invocations")" = 1
+          done
+          echo CONCURRENT_WORKLOAD_PASS
