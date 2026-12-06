@@ -74,7 +74,8 @@ jobs:
           else
             code="$(api -o "$tmp" -w '%{http_code}' -X PATCH -H 'Content-Type: application/json' -d '{"status":"done","comment":"Synthetic replacement worker completed task"}' "$base/api/issues/$iid")"
           fi
-          test "$code" = 200
+          printf "role=%s disposition_http=%s\n" "$role" "$code" >> "$root/worker-diagnostic"
+          if [ "$code" != 200 ]; then cat "$tmp" >> "$root/worker-diagnostic"; exit 1; fi
           printf '%s\n' "$PAPERCLIP_RUN_ID" > "$root/$role.done"
           WORKER
           chmod 700 "$lab/worker.sh"
@@ -88,11 +89,16 @@ jobs:
           python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$lab/issue.json" > "$lab/issue.id"
           iid="$(cat "$lab/issue.id")"
           for i in $(seq 1 45); do test ! -s "$lab/A.done" || break; sleep 2; done
+          cat "$lab/worker-diagnostic" || true
+          pc issue get "$iid" > "$lab/diagnostic-state.json"
+          pc issue runs "$iid" > "$lab/diagnostic-runs.json"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("PRE_HANDOFF_STATE", {k:d.get(k) for k in ("status","assigneeAgentId","checkoutRunId","executionRunId")}); r=json.load(open(sys.argv[2])); print("PRE_HANDOFF_RUNS", [{k:x.get(k) for k in ("runId","status","errorCode","scheduledRetryReason","livenessReason")} for x in r])' "$lab/diagnostic-state.json" "$lab/diagnostic-runs.json"
           test -s "$lab/A.done"
           sleep 10
           pc issue get "$iid" > "$lab/before.json"
           python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["status"]=="blocked" and d["assigneeAgentId"]==sys.argv[2] and not d.get("checkoutRunId") and not d.get("executionRunId"); print("HANDOFF_SOURCE_RELEASED")' "$lab/before.json" "$a"
-          pc issue update "$iid" --status todo --assignee-agent-id "$b" > "$lab/reassigned.json"
+          payload="$(python3 -c 'import json,sys; print(json.dumps({"status":"todo","assigneeAgentId":sys.argv[1]}))' "$b")"
+          curl -fsS --max-time 10 -X PATCH -H "Content-Type: application/json" -d "$payload" "http://127.0.0.1:3100/api/issues/$iid" > "$lab/reassigned.json"
           for i in $(seq 1 45); do test ! -s "$lab/B.done" || break; sleep 2; done
           test -s "$lab/B.done"
           sleep 10
