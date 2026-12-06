@@ -103,3 +103,5 @@ jobs:
           test "$(wc -l < "$lab/invocations")" = 2
           python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["status"]=="done" and not d.get("checkoutRunId") and not d.get("executionRunId")' "$lab/final.json"
           echo AUTOMATIC_INTERRUPTION_RECOVERY_PASS
+
+# Independent repeat qualification 2026-12-06
