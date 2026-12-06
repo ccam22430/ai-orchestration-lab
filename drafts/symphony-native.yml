@@ -23,8 +23,5 @@ jobs:
           mise install
           mise exec -- elixir --version
           mise exec -- mix deps.get
-          unset OPENAI_API_KEY CODEX_API_KEY GITHUB_TOKEN LINEAR_API_KEY
-          export HOME="$(mktemp -d)"
-          export SYMPHONY_RUN_LIVE_E2E=0 SYMPHONY_RUN_GITHUB_LIVE_E2E=0
-          # Runtime network restriction and live-test guard review required before activation.
-          mise exec -- mix test
+          mise exec -- env MIX_ENV=test mix compile
+          mise exec -- bash -c 'set -euo pipefail; export PATH="$PATH"; command -v mix; sudo iptables -I OUTPUT 1 ! -o lo -m owner --uid-owner "$(id -u)" -j REJECT; sudo ip6tables -I OUTPUT 1 ! -o lo -m owner --uid-owner "$(id -u)" -j REJECT; sudo iptables -C OUTPUT ! -o lo -m owner --uid-owner "$(id -u)" -j REJECT; sudo ip6tables -C OUTPUT ! -o lo -m owner --uid-owner "$(id -u)" -j REJECT; env -i PATH="$PATH" HOME="$(mktemp -d)" MIX_ENV=test CI=true SYMPHONY_RUN_LIVE_E2E=0 SYMPHONY_RUN_GITHUB_LIVE_E2E=0 SYMPHONY_RUN_JIRA_LIVE_E2E=0 SYMPHONY_RUN_ASANA_LIVE_E2E=0 SYMPHONY_RUN_GITLAB_LIVE_E2E=0 mix test --no-compile'
