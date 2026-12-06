@@ -22,7 +22,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          lab="$RUNNER_TEMP/paperclip-lab"
+          lab="/tmp/paperclip-lab"
+          mkdir -m 700 "$lab"
           mkdir -p "$lab/home" "$lab/app"
           cd "$lab/app"
           export HOME="$lab/home" npm_config_cache="$lab/cache"
@@ -38,7 +39,7 @@ jobs:
           LAB_DB_PORT: ${{ job.services.postgres.ports[5432] }}
         run: |
           set -euo pipefail
-          lab="$RUNNER_TEMP/paperclip-lab"
+          lab="/tmp/paperclip-lab"
           pid=""
           evidence="$RUNNER_TEMP/paperclip-evidence"
           mkdir -p "$evidence"
@@ -60,6 +61,8 @@ jobs:
             else
               stopped=1
             fi
+            sudo pkill -KILL -u labpaper 2>/dev/null || true
+            if sudo pgrep -u labpaper >/dev/null; then stopped=0; fi
             printf "process_group_stopped=%s\n" "$stopped" >> "$evidence/counts.txt"
             if [ "$stopped" != 1 ]; then rc=1; fi
             for f in invocations witness skipped patch_errors; do
@@ -100,6 +103,7 @@ jobs:
           sudo ip6tables -I OUTPUT 1 ! -o lo -m owner --uid-owner "$uid" -j REJECT
           sudo iptables -C OUTPUT ! -o lo -m owner --uid-owner "$uid" -j REJECT
           sudo ip6tables -C OUTPUT ! -o lo -m owner --uid-owner "$uid" -j REJECT
+          sudo -u labpaper env -i HOME="$HOME" PATH="$PATH" bash -ec 'cd "$1/app"; node --version; test -x node_modules/.bin/paperclipai' _ "$lab"
           checkpoint network-rules-verified
           setsid sudo -u labpaper env -i HOME="$HOME" PATH="$PATH" CI=true PAPERCLIP_TELEMETRY_DISABLED=1 DO_NOT_TRACK=1 DATABASE_URL="postgresql://lab:synthetic-local-only@127.0.0.1:$LAB_DB_PORT/paperclip" timeout 420 "$cli" onboard --yes --bind loopback --no-install-service --data-dir "$lab/data" > "$lab/server.log" 2>&1 &
           pid=$!
