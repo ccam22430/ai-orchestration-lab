@@ -1,0 +1,38 @@
+name: Synthetic runtime identity probe
+on:
+  push:
+    paths:
+      - '.github/workflows/runtime-identity-probe.yml'
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify runtime identity and fixture permissions
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo useradd --system --no-create-home --shell /usr/sbin/nologin labpaper
+          lab="$RUNNER_TEMP/identity-probe"
+          mkdir -p "$lab/home" "$lab/app"
+          sudo chown -R labpaper:labpaper "$lab"
+          sudo chgrp "$(id -gn)" "$lab"
+          sudo chmod 2770 "$lab"
+          sudo setfacl -m "u:$(id -un):rwx" "$lab"
+          sudo setfacl -d -m "u:$(id -un):rwx,u:labpaper:rwx" "$lab"
+          printf 'synthetic fixture\n' > "$lab/fixture"
+          sudo -u labpaper env -i HOME="$lab/home" PATH="$PATH" bash -c 'cd "$1/app"; node --version; cat "$1/fixture"; printf "witness\n" > "$1/witness"' _ "$lab"
+          test "$(cat "$lab/witness")" = witness
+          echo fixture_permissions=PASS
+          setsid sudo -u labpaper env -i HOME="$lab/home" PATH="$PATH" bash -c 'sleep 120 & echo "$!" > "$1/child"; wait' _ "$lab" &
+          pid=$!
+          trap 'sudo pkill -KILL -u labpaper || true; wait "$pid" || true' EXIT
+          for i in $(seq 1 10); do test -s "$lab/child" && break; sleep 1; done
+          child="$(cat "$lab/child")"
+          sudo kill -0 "$child"
+          sudo kill -TERM -- "-$pid" || true
+          for i in $(seq 1 10); do if ! sudo kill -0 "$child" 2>/dev/null; then break; fi; sleep 1; done
+          if sudo kill -0 "$child" 2>/dev/null; then echo group_stop=FAIL; exit 1; fi
+          echo group_stop=PASS
+          echo 'Synthetic runtime identity probe passed' >> "$GITHUB_STEP_SUMMARY"
