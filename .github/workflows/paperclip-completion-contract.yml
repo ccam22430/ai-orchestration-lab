@@ -73,6 +73,10 @@ jobs:
           code="$(api -o "$list" -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d "$payload" "$base/api/issues/$iid/comments")"
           printf 'comment=%s\n' "$code" >> "$root/diagnostic"
           test "$code" = 201
+          code="$(api -o "$list" -w '%{http_code}' "$base/api/issues/$iid/comments")"
+          printf 'comment-list=%s\n' "$code" >> "$root/diagnostic"
+          test "$code" = 200
+          python3 -c 'import json,sys; a=json.load(open(sys.argv[1])); m=[x for x in a if x.get("createdByRunId")==sys.argv[2]]; assert m; print(json.dumps({"comment_associated":True,"comment_count_for_run":len(m)}))' "$list" "$PAPERCLIP_RUN_ID" >> "$root/diagnostic"
           printf '%s\n' "$PAPERCLIP_RUN_ID" >> "$root/witness"
           WORKER
           chmod 700 "$lab/worker.sh"
@@ -100,4 +104,4 @@ jobs:
           echo "Unique run IDs: $(sort -u "$lab/witness" | wc -l)"
           sort -u "$lab/witness" | sed -E 's/.*/Run ID: [synthetic]/'
           pc issue runs "$iid" > "$lab/runs.json"
-          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert len(d)==1; fields=("id","status","invocationSource","triggerDetail","startedAt","finishedAt","retryOfRunId","wakeupRequestId","errorCode"); print(json.dumps([{k:x.get(k) for k in fields} for x in d],sort_keys=True,indent=2))' "$lab/runs.json"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); fields=("id","status","invocationSource","triggerDetail","startedAt","finishedAt","retryOfRunId","wakeupRequestId","errorCode"); print(json.dumps([{k:x.get(k) for k in fields} for x in d],sort_keys=True,indent=2)); assert len(d)==1, f"expected exactly one run, observed {len(d)}"' "$lab/runs.json"
