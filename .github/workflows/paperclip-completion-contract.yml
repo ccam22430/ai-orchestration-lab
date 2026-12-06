@@ -69,16 +69,16 @@ jobs:
           test "$code" = 200
           iid="$(python3 -c 'import json,sys; a=json.load(open(sys.argv[1])); a=[x for x in a if x.get("assigneeAgentId")==sys.argv[2] and x.get("status")=="in_progress"]; assert len(a)==1; print(a[0]["id"])' "$list" "$PAPERCLIP_AGENT_ID")"
           python3 -c 'import json,sys; a=json.load(open(sys.argv[1])); x=next(x for x in a if x["id"]==sys.argv[2]); print(json.dumps({"status":x.get("status"),"assigned":x.get("assigneeAgentId")==sys.argv[3],"checkoutOwner":x.get("checkoutRunId")==sys.argv[4],"executionOwner":x.get("executionRunId")==sys.argv[4]},sort_keys=True))' "$list" "$iid" "$PAPERCLIP_AGENT_ID" "$PAPERCLIP_RUN_ID" >> "$root/diagnostic"
-          payload="$(python3 -c 'import json; print(json.dumps({"body":"Synthetic completion witness: agent executed the assigned task and is reporting its result."}))')"
-          code="$(api -o "$list" -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d "$payload" "$base/api/issues/$iid/comments")"
-          printf 'comment=%s\n' "$code" >> "$root/diagnostic"
-          test "$code" = 201
+          payload="$(python3 -c 'import json; print(json.dumps({"status":"done","comment":"Synthetic completion witness: agent executed the assigned task and is reporting its final result."}))')"
+          code="$(api -o "$list" -w '%{http_code}' -X PATCH -H 'Content-Type: application/json' -d "$payload" "$base/api/issues/$iid")"
+          printf 'completion-patch=%s\n' "$code" >> "$root/diagnostic"
+          test "$code" = 200
           code="$(api -o "$list" -w '%{http_code}' "$base/api/issues/$iid/comments")"
           printf 'comment-list=%s\n' "$code" >> "$root/diagnostic"
           test "$code" = 200
           python3 -c 'import json,sys; a=json.load(open(sys.argv[1])); m=[x for x in a if x.get("createdByRunId")==sys.argv[2]]; assert m; print(json.dumps({"comment_associated":True,"comment_count_for_run":len(m)}))' "$list" "$PAPERCLIP_RUN_ID" >> "$root/diagnostic"
           printf '%s\n' "$PAPERCLIP_RUN_ID" >> "$root/witness"
-          printf 'worker_run_id=%s comment_associated=yes\n' "$PAPERCLIP_RUN_ID" >> "$root/diagnostic"
+          printf 'worker_run_id=%s comment_associated=yes disposition=done\n' "$PAPERCLIP_RUN_ID" >> "$root/diagnostic"
           WORKER
           chmod 700 "$lab/worker.sh"
           for name in Developer Reviewer Skills; do
