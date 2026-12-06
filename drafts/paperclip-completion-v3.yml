@@ -17,12 +17,28 @@ jobs:
           - 5432/tcp
         options: --health-cmd "pg_isready -U lab -d paperclip" --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
-      - name: Start Paperclip with disposable database
+      - name: Install pinned Paperclip package
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/paperclip-lab"
+          mkdir -p "$lab/home" "$lab/app"
+          cd "$lab/app"
+          export HOME="$lab/home" npm_config_cache="$lab/cache"
+          npm init -y >/dev/null
+          echo "::notice::checkpoint=install-start"
+          timeout 240 npm install --ignore-scripts --no-audit --no-fund --save-exact paperclipai@2026.1202.0
+          echo "::notice::checkpoint=install-complete"
+          node -p 'require("./node_modules/paperclipai/package.json").version'
+          test "$(node -p 'require("./node_modules/paperclipai/package.json").version')" = 2026.1202.0
+      - name: Start Paperclip and test completion
+        timeout-minutes: 12
         env:
           LAB_DB_PORT: ${{ job.services.postgres.ports[5432] }}
         run: |
-          set -eu
-          lab="$(mktemp -d)"
+          set -euo pipefail
+          lab="$RUNNER_TEMP/paperclip-lab"
           pid=""
           finish() {
             rc=$?
@@ -40,13 +56,8 @@ jobs:
           trap finish EXIT
           trap 'exit 143' TERM
           trap 'exit 130' INT
-          mkdir -p "$lab/home" "$lab/app"
           cd "$lab/app"
           export HOME="$lab/home" npm_config_cache="$lab/cache"
-          npm init -y >/dev/null
-          echo "::notice::checkpoint=install-start"
-          timeout 240 npm install --ignore-scripts --no-audit --no-fund --save-exact paperclipai@2026.1202.0
-          echo "::notice::checkpoint=install-complete"
           cli="$PWD/node_modules/.bin/paperclipai"
           # Block outbound traffic after dependency installation; local PostgreSQL and HTTP remain available.
           sudo iptables -I OUTPUT 1 ! -o lo -m owner --uid-owner "$(id -u)" -j REJECT
