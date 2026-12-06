@@ -106,3 +106,5 @@ jobs:
           sort -u "$lab/witness" | sed -E 's/.*/Run ID: [synthetic]/'
           pc issue runs "$iid" > "$lab/runs.json"
           python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("RAW_RUN_RECORDS="+json.dumps(d,sort_keys=True)); print("RUN_COUNT="+str(len(d))); assert len(d)==1, f"expected exactly one run, observed {len(d)}"' "$lab/runs.json"
+
+# Diagnostic rerun trigger: 2026-12-06
