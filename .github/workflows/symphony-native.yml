@@ -34,4 +34,24 @@ jobs:
           mise exec -- mix local.rebar --force
           mise exec -- env MIX_ENV=test mix deps.get
           mise exec -- env MIX_ENV=test mix compile
-          mise exec -- bash -c 'set -euo pipefail; export PATH="$PATH"; command -v mix; sudo iptables -I OUTPUT 1 ! -o lo -m owner --uid-owner "$(id -u)" -j REJECT; sudo ip6tables -I OUTPUT 1 ! -o lo -m owner --uid-owner "$(id -u)" -j REJECT; sudo iptables -C OUTPUT ! -o lo -m owner --uid-owner "$(id -u)" -j REJECT; sudo ip6tables -C OUTPUT ! -o lo -m owner --uid-owner "$(id -u)" -j REJECT; env -i PATH="$PATH" HOME="$(mktemp -d)" MIX_ENV=test CI=true SYMPHONY_RUN_LIVE_E2E=0 SYMPHONY_RUN_GITHUB_LIVE_E2E=0 SYMPHONY_RUN_JIRA_LIVE_E2E=0 SYMPHONY_RUN_ASANA_LIVE_E2E=0 SYMPHONY_RUN_GITLAB_LIVE_E2E=0 mix test --no-compile'
+          lab="$(mktemp -d /tmp/symphony.XXXXXXXX)"
+          sudo useradd --system --no-create-home --shell /usr/sbin/nologin labsymphony
+          uid="$(id -u labsymphony)"
+          test "$uid" != 0 && test "$uid" != "$(id -u)"
+          mkdir -p "$lab/home" "$lab/tools"
+          cp -a . "$lab/app"
+          mkdir -p "$lab/home/.mix"
+          cp -a "$HOME/.mix/archives" "$lab/home/.mix/archives"
+          if test -d "$HOME/.mix/elixir"; then cp -a "$HOME/.mix/elixir" "$lab/home/.mix/elixir"; fi
+          erlang="$(mise where erlang)"
+          elixir="$(mise where elixir)"
+          cp -a "$erlang" "$lab/tools/erlang"
+          cp -a "$elixir" "$lab/tools/elixir"
+          sudo chown -R labsymphony:labsymphony "$lab"
+          runtime_path="$lab/tools/elixir/bin:$lab/tools/erlang/bin:/usr/bin:/bin"
+          trap 'sudo pkill -KILL -u labsymphony 2>/dev/null || true' EXIT
+          sudo iptables -I OUTPUT 1 ! -o lo -m owner --uid-owner "$uid" -j REJECT
+          sudo ip6tables -I OUTPUT 1 ! -o lo -m owner --uid-owner "$uid" -j REJECT
+          sudo iptables -C OUTPUT ! -o lo -m owner --uid-owner "$uid" -j REJECT
+          sudo ip6tables -C OUTPUT ! -o lo -m owner --uid-owner "$uid" -j REJECT
+          sudo -u labsymphony env -i PATH="$runtime_path" HOME="$lab/home" MIX_ENV=test CI=true SYMPHONY_RUN_LIVE_E2E=0 SYMPHONY_RUN_GITHUB_LIVE_E2E=0 SYMPHONY_RUN_JIRA_LIVE_E2E=0 SYMPHONY_RUN_ASANA_LIVE_E2E=0 SYMPHONY_RUN_GITLAB_LIVE_E2E=0 bash -ec 'cd "$1/app"; elixir --version; mix test --no-compile' _ "$lab"
