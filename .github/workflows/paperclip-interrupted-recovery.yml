@@ -1,0 +1,105 @@
+name: Paperclip interrupted agent recovery
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/paperclip-interrupted-recovery.yml'
+permissions: {}
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: lab
+          POSTGRES_PASSWORD: synthetic-local-only
+          POSTGRES_DB: paperclip
+        ports:
+          - 5432/tcp
+        options: --health-cmd "pg_isready -U lab -d paperclip" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - name: Start Paperclip with disposable database
+        env:
+          LAB_DB_PORT: ${{ job.services.postgres.ports[5432] }}
+        run: |
+          set -eu
+          lab="$(mktemp -d)"
+          pid=""
+          trap 'if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi; rm -rf "$lab"' EXIT
+          mkdir -p "$lab/home" "$lab/app"
+          cd "$lab/app"
+          export HOME="$lab/home" npm_config_cache="$lab/cache"
+          npm init -y >/dev/null
+          npm install --ignore-scripts --no-audit --no-fund --save-exact paperclipai@2026.1202.0
+          cli="$PWD/node_modules/.bin/paperclipai"
+          env -i HOME="$HOME" PATH="$PATH" CI=true PAPERCLIP_TELEMETRY_DISABLED=true DO_NOT_TRACK=1 DATABASE_URL="postgresql://lab:synthetic-local-only@127.0.0.1:$LAB_DB_PORT/paperclip" timeout 420 "$cli" onboard --yes --bind loopback --no-install-service --data-dir "$lab/data" > "$lab/server.log" 2>&1 &
+          pid=$!
+          ok=0
+          for i in $(seq 1 90); do
+            if curl -fsS --max-time 2 http://127.0.0.1:3100/api/health > "$lab/health.json" 2>/dev/null; then ok=1; break; fi
+            if ! kill -0 "$pid" 2>/dev/null; then break; fi
+            sleep 2
+          done
+          if [ "$ok" != 1 ]; then
+            grep -Ei 'error|failed|missing|listen|port|postgres' "$lab/server.log" | tail -30 | sed -E 's#(postgres(ql)?://)[^ ]+#\1[redacted]#g' || true
+            exit 1
+          fi
+          env -i HOME="$HOME" PATH="$PATH" CI=true timeout 30 "$cli" health --api-base http://127.0.0.1:3100 --json
+          pc() { env -i HOME="$HOME" PATH="$PATH" CI=true PAPERCLIP_TELEMETRY_DISABLED=true timeout 30 "$cli" "$@" --api-base http://127.0.0.1:3100 --json; }
+          pc company create --payload-json '{"name":"Synthetic Lab"}' > "$lab/company.json"
+          cid="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$lab/company.json")"
+          echo "Company created: $cid"
+          pc openapi > "$lab/openapi.json"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps({k:v for k,v in d.get("components",{}).get("schemas",{}).items() if "CreateAgent" in k},indent=2))' "$lab/openapi.json"
+          cat > "$lab/worker.sh" <<'WORKER'
+          #!/bin/sh
+          set -eu
+          root="$(dirname "$0")"
+          base=http://127.0.0.1:3100
+          : "${PAPERCLIP_AGENT_ID:?}" "${PAPERCLIP_RUN_ID:?}" "${PAPERCLIP_API_KEY:?}"
+          api() { curl -sS --max-time 10 -H "Authorization: Bearer $PAPERCLIP_API_KEY" -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID" "$@"; }
+          tmp="$(mktemp "$root/response.XXXXXX")"
+          trap 'rm -f "$tmp"' EXIT
+          for i in $(seq 1 30); do
+            test ! -s "$root/issue.id" || break
+            sleep 1
+          done
+          iid="$(cat "$root/issue.id")"
+          code="$(api -o "$tmp" -w '%{http_code}' "$base/api/issues/$iid")"
+          test "$code" = 200
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["status"]=="in_progress" and d["assigneeAgentId"]==sys.argv[2]; assert sys.argv[3] in (d.get("checkoutRunId"),d.get("executionRunId"))' "$tmp" "$PAPERCLIP_AGENT_ID" "$PAPERCLIP_RUN_ID"
+          printf '%s\n' "$PAPERCLIP_RUN_ID" >> "$root/invocations"
+          if mkdir "$root/first-attempt" 2>/dev/null; then
+            printf '%s\n' "$PAPERCLIP_RUN_ID" > "$root/interrupted"
+            echo SYNTHETIC_PROCESS_INTERRUPTION
+            kill -KILL "$$"
+          fi
+          test "$(cat "$root/interrupted")" != "$PAPERCLIP_RUN_ID"
+          code="$(api -o "$tmp" -w '%{http_code}' -X PATCH -H 'Content-Type: application/json' -d '{"status":"done","comment":"Synthetic recovery completion witness"}' "$base/api/issues/$iid")"
+          test "$code" = 200
+          printf '%s\n' "$PAPERCLIP_RUN_ID" > "$root/recovered"
+          WORKER
+          chmod 700 "$lab/worker.sh"
+          payload="$(python3 -c 'import json,sys; print(json.dumps(dict(name="RecoveryWorker",role="engineer",adapterType="process",adapterConfig=dict(command=sys.argv[1],args=[]),runtimeConfig=dict(heartbeat=dict(enabled=False)))))' "$lab/worker.sh")"
+          pc agent create -C "$cid" --payload-json "$payload" > "$lab/agent.json"
+          aid="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$lab/agent.json")"
+          pc issue create -C "$cid" --title "Synthetic abrupt worker interruption" --status todo --assignee-agent-id "$aid" > "$lab/issue.json"
+          python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$lab/issue.json" > "$lab/issue.id"
+          iid="$(cat "$lab/issue.id")"
+          for i in $(seq 1 90); do
+            test ! -s "$lab/recovered" || break
+            sleep 2
+          done
+          sleep 10
+          pc issue get "$iid" > "$lab/final.json"
+          pc issue runs "$iid" > "$lab/runs.json"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("RECOVERY_FINAL",d["status"],d.get("checkoutRunId"),d.get("executionRunId"))' "$lab/final.json"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("RECOVERY_RUNS",json.dumps([{k:x.get(k) for k in ("id","runId","status","errorCode","signal","scheduledRetryReason","retryOfRunId","livenessReason")} for x in d]))' "$lab/runs.json"
+          grep -Ei 'could not serialize|retry|process.*exit' "$lab/server.log" | tail -20 | sed -E 's#(postgres(ql)?://)[^ ]+#\1[redacted]#g' || true
+          test -s "$lab/interrupted"
+          test -s "$lab/recovered"
+          test "$(wc -l < "$lab/invocations")" = 2
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["status"]=="done" and not d.get("checkoutRunId") and not d.get("executionRunId")' "$lab/final.json"
+          echo AUTOMATIC_INTERRUPTION_RECOVERY_PASS
