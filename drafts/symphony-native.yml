@@ -1,0 +1,30 @@
+name: Symphony native qualification
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch pinned source
+        run: |
+          git clone https://github.com/openai/symphony.git "$RUNNER_TEMP/symphony"
+          cd "$RUNNER_TEMP/symphony"
+          git checkout --detach be10a1b79df723d6d7612b5651c8522704dafb2e
+          git rev-parse HEAD
+      - name: Install runtime and run offline-oriented tests
+        working-directory: ${{ runner.temp }}/symphony/elixir
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v mise
+          mise trust
+          mise install
+          mise exec -- elixir --version
+          mise exec -- mix deps.get
+          unset OPENAI_API_KEY CODEX_API_KEY GITHUB_TOKEN LINEAR_API_KEY
+          export HOME="$(mktemp -d)"
+          export SYMPHONY_RUN_LIVE_E2E=0 SYMPHONY_RUN_GITHUB_LIVE_E2E=0
+          # Runtime network restriction and live-test guard review required before activation.
+          mise exec -- mix test
