@@ -45,19 +45,39 @@ jobs:
           checkpoint() { printf "%s\n" "$1" >> "$evidence/checkpoints.txt"; echo "::notice::checkpoint=$1"; }
           finish() {
             rc=$?
+            trap - EXIT TERM INT
             set +e
+            stopped=0
+            if [ -n "$pid" ]; then
+              kill -TERM -- "-$pid" 2>/dev/null || true
+              for i in $(seq 1 10); do
+                if ! kill -0 -- "-$pid" 2>/dev/null; then break; fi
+                sleep 1
+              done
+              kill -KILL -- "-$pid" 2>/dev/null || true
+              wait "$pid" 2>/dev/null || true
+              if ! kill -0 -- "-$pid" 2>/dev/null; then stopped=1; fi
+            else
+              stopped=1
+            fi
+            printf "process_group_stopped=%s\n" "$stopped" >> "$evidence/counts.txt"
+            if [ "$stopped" != 1 ]; then rc=1; fi
             for f in invocations witness skipped patch_errors; do
               n=0
               if test -f "$lab/$f"; then n="$(wc -l < "$lab/$f")"; fi
               printf "%s=%s\n" "$f" "$n" >> "$evidence/counts.txt"
               echo "::notice::evidence=$f count=$n"
+              if [ "$rc" = 0 ]; then
+                case "$f" in
+                  invocations|witness) test "$n" = 1 || rc=1 ;;
+                  patch_errors) test "$n" = 0 || rc=1 ;;
+                esac
+              fi
             done
             printf "exit_code=%s\n" "$rc" >> "$evidence/counts.txt"
             echo "::notice::exit_code=$rc"
-            if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
-            sudo iptables -D OUTPUT ! -o lo -m owner --uid-owner "$(id -u)" -j REJECT || true
-            sudo ip6tables -D OUTPUT ! -o lo -m owner --uid-owner "$(id -u)" -j REJECT || true
-            rm -rf "$lab"
+            # Keep egress restrictions until the disposable runner is destroyed.
+            # Do not claim process-group termination proves no detached descendants.
             exit "$rc"
           }
           trap finish EXIT
@@ -72,7 +92,7 @@ jobs:
           sudo iptables -C OUTPUT ! -o lo -m owner --uid-owner "$(id -u)" -j REJECT
           sudo ip6tables -C OUTPUT ! -o lo -m owner --uid-owner "$(id -u)" -j REJECT
           checkpoint network-rules-verified
-          env -i HOME="$HOME" PATH="$PATH" CI=true PAPERCLIP_TELEMETRY_DISABLED=1 DO_NOT_TRACK=1 DATABASE_URL="postgresql://lab:synthetic-local-only@127.0.0.1:$LAB_DB_PORT/paperclip" timeout 420 "$cli" onboard --yes --bind loopback --no-install-service --data-dir "$lab/data" > "$lab/server.log" 2>&1 &
+          setsid env -i HOME="$HOME" PATH="$PATH" CI=true PAPERCLIP_TELEMETRY_DISABLED=1 DO_NOT_TRACK=1 DATABASE_URL="postgresql://lab:synthetic-local-only@127.0.0.1:$LAB_DB_PORT/paperclip" timeout 420 "$cli" onboard --yes --bind loopback --no-install-service --data-dir "$lab/data" > "$lab/server.log" 2>&1 &
           pid=$!
           ok=0
           for i in $(seq 1 90); do
@@ -174,7 +194,7 @@ jobs:
           echo "Invocations: $(wc -l < "$lab/invocations"); completion effects: $(wc -l < "$lab/witness")"
           test "$(wc -l < "$lab/witness")" -eq 1
           test "$(wc -l < "$lab/invocations")" -eq 1
-          checkpoint all-assertions-passed
+          checkpoint observation-window-assertions-passed
       - name: Publish sanitized evidence
         if: ${{ always() }}
         shell: bash
