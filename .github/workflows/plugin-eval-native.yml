@@ -21,10 +21,17 @@ jobs:
           set -euo pipefail
           node --version
           node -e 'if (+process.versions.node.split(".")[0] < 20) process.exit(1)'
-          home="$(mktemp -d)"
-          sudo iptables -I OUTPUT 1 ! -o lo -m owner --uid-owner "$(id -u)" -j REJECT
-          sudo ip6tables -I OUTPUT 1 ! -o lo -m owner --uid-owner "$(id -u)" -j REJECT
-          sudo iptables -C OUTPUT ! -o lo -m owner --uid-owner "$(id -u)" -j REJECT
-          sudo ip6tables -C OUTPUT ! -o lo -m owner --uid-owner "$(id -u)" -j REJECT
-          env -i PATH="$PATH" HOME="$home" CI=true node ./scripts/plugin-eval.js --help
-          env -i PATH="$PATH" HOME="$home" CI=true npm test
+          sudo useradd --system --no-create-home --shell /usr/sbin/nologin labfaber
+          uid="$(id -u labfaber)"
+          test "$uid" != 0 && test "$uid" != "$(id -u)"
+          lab="$(mktemp -d /tmp/faber.XXXXXXXX)"
+          mkdir "$lab/home"
+          cp -a . "$lab/app"
+          sudo chown -R labfaber:labfaber "$lab"
+          home="$lab/home"
+          trap 'sudo pkill -KILL -u labfaber 2>/dev/null || true' EXIT
+          sudo iptables -I OUTPUT 1 ! -o lo -m owner --uid-owner "$uid" -j REJECT
+          sudo ip6tables -I OUTPUT 1 ! -o lo -m owner --uid-owner "$uid" -j REJECT
+          sudo iptables -C OUTPUT ! -o lo -m owner --uid-owner "$uid" -j REJECT
+          sudo ip6tables -C OUTPUT ! -o lo -m owner --uid-owner "$uid" -j REJECT
+          sudo -u labfaber env -i PATH="$PATH" HOME="$home" CI=true bash -ec 'cd "$1/app"; node ./scripts/plugin-eval.js --help; npm test' _ "$lab"
