@@ -14,7 +14,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo useradd --system --no-create-home --shell /usr/sbin/nologin labpaper
-          lab="$RUNNER_TEMP/identity-probe"
+          lab="$(mktemp -d /tmp/identity-probe.XXXXXXXX)"
           mkdir -p "$lab/home" "$lab/app"
           sudo chown -R labpaper:labpaper "$lab"
           sudo chgrp "$(id -gn)" "$lab"
@@ -22,7 +22,7 @@ jobs:
           sudo setfacl -m "u:$(id -un):rwx" "$lab"
           sudo setfacl -d -m "u:$(id -un):rwx,u:labpaper:rwx" "$lab"
           printf 'synthetic fixture\n' > "$lab/fixture"
-          sudo -u labpaper env -i HOME="$lab/home" PATH="$PATH" bash -c 'cd "$1/app"; node --version; cat "$1/fixture"; printf "witness\n" > "$1/witness"' _ "$lab"
+          sudo -u labpaper env -i HOME="$lab/home" PATH="$PATH" bash -ec 'cd "$1/app"; node --version; cat "$1/fixture"; printf "witness\n" > "$1/witness"' _ "$lab"
           test "$(cat "$lab/witness")" = witness
           echo fixture_permissions=PASS
           setsid sudo -u labpaper env -i HOME="$lab/home" PATH="$PATH" bash -c 'sleep 120 & echo "$!" > "$1/child"; wait' _ "$lab" &
