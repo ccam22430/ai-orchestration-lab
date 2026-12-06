@@ -34,7 +34,7 @@ jobs:
           npm init -y >/dev/null
           npm install --ignore-scripts --no-audit --no-fund --save-exact paperclipai@2026.1202.0
           cli="$PWD/node_modules/.bin/paperclipai"
-          env -i HOME="$HOME" PATH="$PATH" CI=true PAPERCLIP_TELEMETRY_DISABLED=true DO_NOT_TRACK=1 DATABASE_URL="postgresql://lab:synthetic-local-only@127.0.0.1:$LAB_DB_PORT/paperclip" timeout 420 "$cli" onboard --yes --bind loopback --no-install-service --data-dir "$lab/data" > "$lab/server.log" 2>&1 &
+          env -i HOME="$HOME" PATH="$PATH" CI=true PAPERCLIP_TELEMETRY_DISABLED=1 DO_NOT_TRACK=1 DATABASE_URL="postgresql://lab:synthetic-local-only@127.0.0.1:$LAB_DB_PORT/paperclip" timeout 420 "$cli" onboard --yes --bind loopback --no-install-service --data-dir "$lab/data" > "$lab/server.log" 2>&1 &
           pid=$!
           ok=0
           for i in $(seq 1 90); do
@@ -47,7 +47,7 @@ jobs:
             exit 1
           fi
           env -i HOME="$HOME" PATH="$PATH" CI=true timeout 30 "$cli" health --api-base http://127.0.0.1:3100 --json
-          pc() { env -i HOME="$HOME" PATH="$PATH" CI=true PAPERCLIP_TELEMETRY_DISABLED=true timeout 30 "$cli" "$@" --api-base http://127.0.0.1:3100 --json; }
+          pc() { env -i HOME="$HOME" PATH="$PATH" CI=true PAPERCLIP_TELEMETRY_DISABLED=1 timeout 30 "$cli" "$@" --api-base http://127.0.0.1:3100 --json; }
           pc company create --payload-json '{"name":"Synthetic Lab"}' > "$lab/company.json"
           cid="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$lab/company.json")"
           echo "Company created: $cid"
@@ -105,6 +105,7 @@ jobs:
           #!/bin/sh
           exec python3 "$(dirname "$0")/worker.py"
           WORKER
+          python3 -m py_compile "$lab/worker.py"
           chmod 700 "$lab/worker.sh"
           for name in Developer Reviewer Skills; do
             payload="$(python3 -c 'import json,sys; print(json.dumps(dict(name=sys.argv[1],role="engineer",reportsTo=sys.argv[2],adapterType="process",adapterConfig=dict(command=sys.argv[3],args=[]),runtimeConfig=dict(heartbeat=dict(enabled=False,intervalSec=3600)))))' "$name" "$leader" "$lab/worker.sh")"
@@ -124,7 +125,7 @@ jobs:
           sleep 15
           pc issue get "$iid" > "$lab/final.json"
           pc issue runs "$iid" > "$lab/runs.json"
-          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d; print(json.dumps([{k:r.get(k) for k in ('runId','runtimeMode','status','adapterType')} for r in d])); assert all(r.get('runtimeMode')=='legacy' for r in d)' "$lab/runs.json"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d; print(json.dumps([{k:r.get(k) for k in ("runId","runtimeMode","status","adapterType")} for r in d])); assert all(r.get("runtimeMode")=="legacy" for r in d)' "$lab/runs.json"
           test -s "$lab/witness"
           test ! -s "$lab/patch_errors"
           python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["status"]=="done"; print("Final status:",d["status"])' "$lab/final.json"
