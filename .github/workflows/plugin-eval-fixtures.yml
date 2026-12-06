@@ -1,0 +1,47 @@
+name: Plugin Eval synthetic fixtures
+on:
+  push:
+    paths:
+      - '.github/workflows/plugin-eval-fixtures.yml'
+permissions: {}
+jobs:
+  fixtures:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Fetch pinned source
+        run: |
+          git clone --no-checkout https://github.com/openai/plugins.git "$RUNNER_TEMP/plugins"
+          git -C "$RUNNER_TEMP/plugins" checkout --detach 981b02c0c44058b595f3b4180002c3ae3c806d40
+          test "$(git -C "$RUNNER_TEMP/plugins" rev-parse HEAD)" = 981b02c0c44058b595f3b4180002c3ae3c806d40
+      - name: Analyze synthetic skills without model calls
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab="$(mktemp -d /tmp/faber-fixtures.XXXXXXXX)"
+          mkdir -p "$lab/home" "$lab/good" "$lab/bad"
+          cp -a "$RUNNER_TEMP/plugins/plugins/plugin-eval" "$lab/app"
+          printf '%s\n' '---' 'name: good' 'description: Use when checking a synthetic fixture.' '---' '# Good' 'Read the fixture and report its status.' > "$lab/good/SKILL.md"
+          printf '%s\n' '---' 'name: Bad_Name' '---' '# Bad' '[Missing reference](missing.md)' > "$lab/bad/SKILL.md"
+          sudo useradd --system --no-create-home --shell /usr/sbin/nologin labfixture
+          uid="$(id -u labfixture)"
+          sudo chown -R labfixture:labfixture "$lab"
+          trap 'sudo pkill -KILL -u labfixture 2>/dev/null || true' EXIT
+          sudo iptables -I OUTPUT 1 ! -o lo -m owner --uid-owner "$uid" -j REJECT
+          sudo ip6tables -I OUTPUT 1 ! -o lo -m owner --uid-owner "$uid" -j REJECT
+          sudo iptables -C OUTPUT ! -o lo -m owner --uid-owner "$uid" -j REJECT
+          sudo ip6tables -C OUTPUT ! -o lo -m owner --uid-owner "$uid" -j REJECT
+          sudo -u labfixture env -i HOME="$lab/home" PATH="$PATH" CI=true bash -ec 'cd "$1/app"; for x in good bad; do node scripts/plugin-eval.js analyze "$1/$x" --format json --output "$1/$x.json"; done' _ "$lab"
+          sudo python3 - "$lab" <<'PY'
+          import json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          def failures(name):
+              data = json.loads((root / (name + ".json")).read_text())
+              return {c["id"] for c in data["checks"] if c["status"] == "fail"}
+          good, bad = failures("good"), failures("bad")
+          print("good_failures", sorted(good))
+          print("bad_failures", sorted(bad))
+          assert not good
+          assert {"name-not-hyphen-case", "description-missing", "broken-relative-links"} <= bad
+          print("fixture_detection=PASS")
+          PY
