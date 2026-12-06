@@ -41,8 +41,10 @@ jobs:
           mkdir -p "$lab/home" "$lab/tools"
           cp -a . "$lab/app"
           mkdir -p "$lab/home/.mix"
-          cp -a "$HOME/.mix/archives" "$lab/home/.mix/archives"
-          if test -d "$HOME/.mix/elixir"; then cp -a "$HOME/.mix/elixir" "$lab/home/.mix/elixir"; fi
+          mix_home="$(mise exec -- mix run --no-compile --no-start --no-deps-check -e 'IO.write(Mix.Utils.mix_home())' | tail -n 1)"
+          test -d "$mix_home"
+          if test -d "$mix_home/archives"; then cp -a "$mix_home/archives" "$lab/home/.mix/archives"; fi
+          if test -d "$mix_home/elixir"; then cp -a "$mix_home/elixir" "$lab/home/.mix/elixir"; fi
           erlang="$(mise where erlang)"
           elixir="$(mise where elixir)"
           cp -a "$erlang" "$lab/tools/erlang"
