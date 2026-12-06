@@ -1,0 +1,47 @@
+name: Synthetic runner isolation probe
+on:
+  push:
+    paths:
+      - '.github/workflows/runner-isolation-probe.yml'
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify dedicated unprivileged UID isolation
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo useradd --system --no-create-home --shell /usr/sbin/nologin labprobe
+          uid="$(id -u labprobe)"
+          test "$uid" != "$(id -u)"
+          test "$uid" != 0
+          sudo iptables -I OUTPUT 1 ! -o lo -m owner --uid-owner "$uid" -j REJECT
+          sudo ip6tables -I OUTPUT 1 ! -o lo -m owner --uid-owner "$uid" -j REJECT
+          sudo iptables -C OUTPUT ! -o lo -m owner --uid-owner "$uid" -j REJECT
+          sudo ip6tables -C OUTPUT ! -o lo -m owner --uid-owner "$uid" -j REJECT
+          python3 -m http.server 18765 --bind 127.0.0.1 --directory "$(mktemp -d)" >/dev/null 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for i in $(seq 1 10); do
+            if curl -fsS --max-time 1 http://127.0.0.1:18765/ >/dev/null; then break; fi
+            sleep 1
+          done
+          sudo -u labprobe env -i PATH=/usr/bin:/bin curl -fsS --max-time 3 http://127.0.0.1:18765/ >/dev/null
+          echo "loopback=PASS"
+          ip="$(getent ahostsv4 api.github.com | awk 'NR==1 {print $1}')"
+          test -n "$ip"
+          curl -4 -fsS --max-time 10 --resolve "api.github.com:443:$ip" https://api.github.com/zen >/dev/null
+          echo "runner_ipv4=PASS"
+          before="$(sudo iptables -L OUTPUT -v -n -x | awk -v u="$uid" '$0 ~ ("owner UID match " u "($| )") {if (!seen++) print $1}')"
+          test -n "$before"
+          if sudo -u labprobe env -i PATH=/usr/bin:/bin curl -4 -fsS --max-time 5 --resolve "api.github.com:443:$ip" https://api.github.com/zen >/dev/null 2>&1; then
+            echo "isolated_ipv4=FAIL"
+            exit 1
+          fi
+          after="$(sudo iptables -L OUTPUT -v -n -x | awk -v u="$uid" '$0 ~ ("owner UID match " u "($| )") {print $1; exit}')"
+          test "$after" -gt "$before"
+          echo "isolated_ipv4=PASS"
+          echo "IPv6 rule installed; actual IPv6 connectivity not qualified"
+          echo "Synthetic UID isolation probe completed (IPv4 only)" >> "$GITHUB_STEP_SUMMARY"
