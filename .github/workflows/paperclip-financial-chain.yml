@@ -1,0 +1,118 @@
+name: Paperclip combined financial admission qualification
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/paperclip-financial-chain.yml'
+permissions: {}
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: lab
+          POSTGRES_PASSWORD: synthetic-local-only
+          POSTGRES_DB: paperclip
+        ports:
+          - 5432/tcp
+        options: --health-cmd "pg_isready -U lab -d paperclip" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - name: Start Paperclip with disposable database
+        env:
+          LAB_DB_PORT: ${{ job.services.postgres.ports[5432] }}
+        run: |
+          set -eu
+          lab="$(mktemp -d)"
+          pid=""
+          trap 'if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi; rm -rf "$lab"' EXIT
+          mkdir -p "$lab/home" "$lab/app"
+          cd "$lab/app"
+          export HOME="$lab/home" npm_config_cache="$lab/cache"
+          npm init -y >/dev/null
+          npm install --ignore-scripts --no-audit --no-fund --save-exact paperclipai@2026.1202.0
+          cli="$PWD/node_modules/.bin/paperclipai"
+          env -i HOME="$HOME" PATH="$PATH" CI=true PAPERCLIP_TELEMETRY_DISABLED=true DO_NOT_TRACK=1 DATABASE_URL="postgresql://lab:synthetic-local-only@127.0.0.1:$LAB_DB_PORT/paperclip" timeout 660 "$cli" onboard --yes --bind loopback --no-install-service --data-dir "$lab/data" > "$lab/server.log" 2>&1 &
+          pid=$!
+          ok=0
+          for i in $(seq 1 90); do
+            if curl -fsS --max-time 2 http://127.0.0.1:3100/api/health > "$lab/health.json" 2>/dev/null; then ok=1; break; fi
+            if ! kill -0 "$pid" 2>/dev/null; then break; fi
+            sleep 2
+          done
+          if [ "$ok" != 1 ]; then
+            grep -Ei 'error|failed|missing|listen|port|postgres' "$lab/server.log" | tail -30 | sed -E 's#(postgres(ql)?://)[^ ]+#\1[redacted]#g' || true
+            exit 1
+          fi
+          env -i HOME="$HOME" PATH="$PATH" CI=true timeout 30 "$cli" health --api-base http://127.0.0.1:3100 --json
+          pc() { env -i HOME="$HOME" PATH="$PATH" CI=true PAPERCLIP_TELEMETRY_DISABLED=true timeout 30 "$cli" "$@" --api-base http://127.0.0.1:3100 --json; }
+          pc company create --payload-json '{"name":"Synthetic Lab"}' > "$lab/company.json"
+          cid="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$lab/company.json")"
+          echo "Company created: $cid"
+          pc openapi > "$lab/openapi.json"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps({k:v for k,v in d.get("components",{}).get("schemas",{}).items() if "CreateAgent" in k},indent=2))' "$lab/openapi.json"
+          cat > "$lab/worker.sh" <<'WORKER'
+          #!/bin/sh
+          set -eu
+          root="$(dirname "$0")"
+          base=http://127.0.0.1:3100
+          : "${PAPERCLIP_AGENT_ID:?}" "${PAPERCLIP_RUN_ID:?}" "${PAPERCLIP_API_KEY:?}"
+          api() { curl -sS --max-time 10 -H "Authorization: Bearer $PAPERCLIP_API_KEY" -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID" "$@"; }
+          tmp="$(mktemp "$root/response.XXXXXX")"
+          trap 'rm -f "$tmp"' EXIT
+          for i in $(seq 1 30); do
+            test ! -s "$root/issue.id" || break
+            sleep 1
+          done
+          iid="$(cat "$root/issue.id")"
+          code="$(api -o "$tmp" -w '%{http_code}' "$base/api/issues/$iid")"
+          test "$code" = 200
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["status"]=="in_progress" and d["assigneeAgentId"]==sys.argv[2]; assert sys.argv[3] in (d.get("checkoutRunId"),d.get("executionRunId"))' "$tmp" "$PAPERCLIP_AGENT_ID" "$PAPERCLIP_RUN_ID"
+          printf '%s\n' "$PAPERCLIP_RUN_ID" >> "$root/invocations"
+          exit 42
+          WORKER
+          chmod 700 "$lab/worker.sh"
+          payload="$(python3 -c 'import json,sys; print(json.dumps(dict(name="FailingWorker",role="engineer",adapterType="process",adapterConfig=dict(command=sys.argv[1],args=[]),runtimeConfig=dict(heartbeat=dict(enabled=False)))))' "$lab/worker.sh")"
+          pc agent create -C "$cid" --payload-json "$payload" > "$lab/agent.json"
+          aid="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$lab/agent.json")"
+          base=http://127.0.0.1:3100/api
+          python3 - "$cid" "$aid" <<'PY'
+          import sys, urllib.request, json
+          cid,aid=sys.argv[1:]
+          base="http://127.0.0.1:3100/api"
+          def call(path,method="GET",body=None):
+              req=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),headers={"Content-Type":"application/json"},method=method)
+              with urllib.request.urlopen(req,timeout=10) as r: return json.load(r)
+          def dispatch(provider,quota):
+              if provider!="synthetic-local" or quota!="available": return None
+              return call("/companies/"+cid+"/issues","POST",dict(title="Authorized synthetic task",status="backlog"))
+          for provider,quota in [("paid-api","available"),("unknown","available"),("synthetic-local","exhausted"),("synthetic-local","unknown")]:
+              assert dispatch(provider,quota) is None
+              print("PRE_ADMISSION_DENIED",provider,quota)
+          issue=dispatch("synthetic-local","available")
+          assert issue["id"] and issue["status"]=="backlog"
+          print("PRE_ADMISSION_ALLOWED",issue["id"])
+          PY
+          curl -fsS -X PATCH -H 'Content-Type: application/json' -d '{"budgetMonthlyCents":1}' "$base/agents/$aid/budgets" > "$lab/budget.json"
+          python3 -c 'import json,sys,datetime; print(json.dumps(dict(agentId=sys.argv[1],provider="synthetic",model="no-provider-call",costCents=2,occurredAt=datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00","Z"))))' "$aid" > "$lab/cost.json"
+          code="$(curl -sS -o "$lab/cost-result.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary @"$lab/cost.json" "$base/companies/$cid/cost-events")"
+          echo "SYNTHETIC_COST_HTTP=$code"
+          case "$code" in 200|201) ;; *) cat "$lab/cost-result.json"; exit 1;; esac
+          for i in $(seq 1 30); do
+            curl -fsS "$base/agents/$aid" > "$lab/agent-state.json"
+            if python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["status"]=="paused"' "$lab/agent-state.json" 2>/dev/null; then break; fi
+            sleep 2
+          done
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("BUDGET_AGENT_STATE",d["status"]); assert d["status"]=="paused"' "$lab/agent-state.json"
+          pc issue create -C "$cid" --title "Synthetic budget gated task" --status todo --assignee-agent-id "$aid" > "$lab/issue.json"
+          python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$lab/issue.json" > "$lab/issue.id"
+          iid="$(cat "$lab/issue.id")"
+          for i in $(seq 1 8); do
+            sleep 15
+            test ! -s "$lab/invocations"
+            pc issue runs "$iid" > "$lab/runs.json"
+            python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print("BUDGET_GATED_RUNS",len(r)); assert len(r)==0' "$lab/runs.json"
+          done
+          echo COMBINED_FINANCIAL_CHAIN_PASS
