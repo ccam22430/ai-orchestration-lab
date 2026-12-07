@@ -25,6 +25,7 @@ jobs:
         run: |
           corepack enable
           pnpm install --frozen-lockfile
+          pnpm --filter @paperclipai/plugin-sdk... run build
       - name: Run upstream synthetic quota tests
         working-directory: upstream
         run: |
