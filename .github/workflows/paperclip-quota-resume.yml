@@ -31,5 +31,15 @@ jobs:
         run: |
           unset OPENAI_API_KEY ANTHROPIC_API_KEY CODEX_API_KEY
           export CODEX_HOME="$(mktemp -d)"
+          # Synthetic adapter only: explicit dummy credential in fixture, never a real secret.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('server/src/__tests__/heartbeat-provider-limit-wait.test.ts')
+          s = p.read_text()
+          old = 'adapterType, status: "idle", adapterConfig: {}'
+          assert s.count(old) == 1
+          assert 'registerServerAdapter({' in s and 'dispatched.add(input.runId)' in s
+          p.write_text(s.replace(old, 'adapterType, status: "idle", adapterConfig: { env: { OPENAI_API_KEY: "synthetic-invalid-not-a-real-key" } }'))
+          PY
           pnpm exec vitest run server/src/__tests__/heartbeat-provider-limit-wait.test.ts
           echo QUOTA_RESUME_TEST_COMMAND_PASS
