@@ -1,0 +1,34 @@
+name: Paperclip persisted quota wait and resume qualification
+on:
+  push:
+    branches: [lab/paperclip-exclusive-reservation]
+    paths: ['.github/workflows/paperclip-quota-resume.yml']
+permissions:
+  contents: read
+jobs:
+  quota:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Fetch pinned upstream source
+        run: |
+          git init upstream
+          git -C upstream remote add origin https://github.com/paperclipai/paperclip.git
+          git -C upstream fetch --depth=1 origin 1ffe1fecb0d2dab06987d89069fe502842f75d9b
+          git -C upstream checkout --detach FETCH_HEAD
+          test "$(git -C upstream rev-parse HEAD)" = 1ffe1fecb0d2dab06987d89069fe502842f75d9b
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install pinned dependencies
+        working-directory: upstream
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+      - name: Run upstream synthetic quota tests
+        working-directory: upstream
+        run: |
+          unset OPENAI_API_KEY ANTHROPIC_API_KEY CODEX_API_KEY
+          export CODEX_HOME="$(mktemp -d)"
+          pnpm exec vitest run server/src/__tests__/heartbeat-provider-limit-wait.test.ts
+          echo QUOTA_RESUME_TEST_COMMAND_PASS
